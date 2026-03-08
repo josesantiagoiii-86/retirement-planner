@@ -39,14 +39,14 @@ function useDebounce(value, delay) {
    - 401K/TSP last resort (penalties before 59.5, taxable)
 */
 
-function runProjection(inputs) {
+function runProjection(inputs, getReturns) {
   const {
     currentAge, retirementAge, lifeExpectancy,
     accounts, returnAssumptions,
     preRetirementAllocation, postRetirementAllocation,
     socialSecurity, pension,
     location, expenseGrowthRate, effectiveTaxRate,
-    rothConversion, lumpSumEvents,
+    spending, rothConversion, lumpSumEvents,
   } = inputs;
 
   const blendedPre =
@@ -74,6 +74,7 @@ function runProjection(inputs) {
   let retireNestEgg = 0;
   let ruined = false;
   let ruinAge = null;
+  let highWaterMark = 0;
   const data = [];
 
   for (let age = currentAge; age <= lifeExpectancy; age++) {
@@ -81,12 +82,20 @@ function runProjection(inputs) {
     const isRetired = age >= retirementAge;
     const yearsRetired = isRetired ? age - retirementAge : 0;
 
-    // Return rates: Vanguard uses S&P (stocks), 401K/Roth use blended
-    const vanguardReturn = isRetired
-      ? returnAssumptions.stocks * (postRetirementAllocation.stocks / 100) + returnAssumptions.bonds * (postRetirementAllocation.bonds / 100) + returnAssumptions.cash * (postRetirementAllocation.cash / 100)
-      : returnAssumptions.stocks; // pre-retirement Vanguard is ~100% S&P
-    const tradReturn = isRetired ? blendedPost : 0.065; // target date fund ~6.5%
-    const rothReturn = blendedPost;
+    // Return rates: either from randomized generator (MC) or fixed (deterministic)
+    let vanguardReturn, tradReturn, rothReturn, cashReturn;
+    if (getReturns) {
+      const r = getReturns(isRetired, inputs);
+      vanguardReturn = r.vanguard;
+      tradReturn = r.trad;
+      rothReturn = r.roth;
+      cashReturn = r.cash;
+    } else {
+      vanguardReturn = isRetired ? blendedPost : returnAssumptions.stocks;
+      tradReturn = isRetired ? blendedPost : 0.065;
+      rothReturn = blendedPost;
+      cashReturn = returnAssumptions.cash;
+    }
 
     let expenses = 0, ssIncome = 0, pensionIncome = 0;
     let fromPortfolio = 0, taxOnWithdrawal = 0;
@@ -103,7 +112,7 @@ function runProjection(inputs) {
       growthTrad = trad401k * tradReturn;
       trad401k += growthTrad + accounts.contribution401k;
 
-      growthCash = cashAcct * returnAssumptions.cash;
+      growthCash = cashAcct * cashReturn;
       cashAcct += growthCash;
 
       // Lump sums go to Vanguard
@@ -151,13 +160,30 @@ function runProjection(inputs) {
       trad401k += growthTrad;
       growthRoth = roth * rothReturn;
       roth += growthRoth;
-      growthCash = cashAcct * returnAssumptions.cash;
+      growthCash = cashAcct * cashReturn;
       cashAcct += growthCash;
 
-      // 3. Calculate expenses
+      // Snapshot balance after growth, before withdrawals (for withdrawal rate calc)
+      const balBeforeWithdraw = vanguard + trad401k + roth + cashAcct;
+
+      // 3. Calculate expenses with spending flexibility
       const inSpain = location.spainFirst && yearsRetired < location.yearsInSpain;
-      const baseExp = inSpain ? location.expensesSpain : location.expensesCT;
-      expenses = baseExp * Math.pow(1 + expenseGrowthRate, yearsRetired);
+      const baseFixed = inSpain ? location.fixedSpain : location.fixedCT;
+      const baseDiscretionary = inSpain ? location.discretionarySpain : location.discretionaryCT;
+
+      const inflatedFixed = baseFixed * Math.pow(1 + expenseGrowthRate, yearsRetired);
+      let inflatedDiscretionary = baseDiscretionary * Math.pow(1 + expenseGrowthRate, yearsRetired);
+
+      // High-water mark dip detection
+      highWaterMark = Math.max(highWaterMark, balBeforeWithdraw);
+      const dipFromPeak = highWaterMark > 0 ? 1 - (balBeforeWithdraw / highWaterMark) : 0;
+      let spendingCut = false;
+      if (dipFromPeak >= spending.dipThreshold) {
+        inflatedDiscretionary *= (1 - spending.discretionaryCut);
+        spendingCut = true;
+      }
+
+      expenses = inflatedFixed + inflatedDiscretionary;
 
       // 4. Other income
       if (socialSecurity.enabled && age >= socialSecurity.startAge) {
@@ -262,6 +288,8 @@ function runProjection(inputs) {
         roth: Math.round(roth),
         cashAcct: Math.round(cashAcct),
         balance: Math.round(totalBal),
+        withdrawRate: balBeforeWithdraw > 0 ? (fromPortfolio + taxOnWithdrawal) / balBeforeWithdraw : 0,
+        spendingCut,
       });
     }
   }
@@ -271,6 +299,57 @@ function runProjection(inputs) {
     finalBalance: data[data.length - 1]?.balance || 0,
     ruined, ruinAge, totalWithdrawn: Math.round(totalWithdrawn),
     totalTaxPaid: Math.round(totalTaxPaid), blendedPre, blendedPost,
+  };
+}
+
+
+/* ═══════════════════════════════════════════
+   MONTE CARLO - reuses runProjection exactly
+   ═══════════════════════════════════════════ */
+
+function boxMuller() {
+  let u1; const u2 = Math.random();
+  do { u1 = Math.random(); } while (u1 === 0);
+  return Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
+}
+
+function sampleReturn(mean, std) {
+  const z = boxMuller();
+  const mu = Math.log(1 + mean) - (std * std) / 2;
+  return Math.exp(mu + std * z) - 1;
+}
+
+const VOL = { stocks: 0.18, bonds: 0.06, cash: 0.01 };
+
+function mcReturnsGenerator(isRetired, inputs) {
+  const rStocks = sampleReturn(inputs.returnAssumptions.stocks, VOL.stocks);
+  const rBonds = sampleReturn(inputs.returnAssumptions.bonds, VOL.bonds);
+  const rCash = sampleReturn(inputs.returnAssumptions.cash, VOL.cash);
+  const alloc = isRetired ? inputs.postRetirementAllocation : inputs.preRetirementAllocation;
+  const blended = (alloc.stocks / 100) * rStocks + (alloc.bonds / 100) * rBonds + (alloc.cash / 100) * rCash;
+  return {
+    vanguard: isRetired ? blended : rStocks,
+    trad: isRetired ? blended : sampleReturn(0.065, 0.08),
+    roth: blended,
+    cash: rCash,
+  };
+}
+
+function runMonteCarlo(inputs, runs = 500) {
+  let successes = 0;
+  const endingBalances = [];
+  for (let i = 0; i < runs; i++) {
+    const result = runProjection(inputs, mcReturnsGenerator);
+    endingBalances.push(result.finalBalance);
+    if (!result.ruined) successes++;
+  }
+  endingBalances.sort((a, b) => a - b);
+  return {
+    successRate: successes / runs,
+    runs,
+    medianEnding: endingBalances[Math.floor(runs / 2)],
+    p10Ending: endingBalances[Math.floor(runs * 0.1)],
+    p90Ending: endingBalances[Math.floor(runs * 0.9)],
   };
 }
 
@@ -387,6 +466,7 @@ function ChartTooltip({ active, payload }) {
       <p className="text-violet-300">Roth: {fmt(d.roth)}</p>
       <p className="text-green-300">Cash: {fmt(d.cashAcct)}</p>
       {d.rothConversion > 0 && <p className="text-pink-300">Roth conversion: {fmt(d.rothConversion)}</p>}
+      {d.spendingCut && <p className="text-amber-400 font-semibold">Spending cut active</p>}
       {d.lumpSum !== 0 && d.lumpSum && <p className="text-teal-400 font-semibold">Lump sum: {d.lumpSum > 0 ? "+" : ""}{fmt(d.lumpSum)}</p>}
     </div>
   );
@@ -417,7 +497,15 @@ const DEFAULTS = {
   postRetirementAllocation: { stocks: 60, bonds: 30, cash: 10 },
   socialSecurity: { enabled: true, annualBenefit: 24000, startAge: 62 },
   pension: { enabled: true, annualBenefit: 15000, startAge: 60 },
-  location: { spainFirst: false, yearsInSpain: 10, expensesCT: 210000, expensesSpain: 137000 },
+  location: {
+    spainFirst: false, yearsInSpain: 10,
+    fixedCT: 120000, discretionaryCT: 63000,
+    fixedSpain: 80000, discretionarySpain: 39000,
+  },
+  spending: {
+    dipThreshold: 0.20,
+    discretionaryCut: 0.50,
+  },
   expenseGrowthRate: 0.03,
   effectiveTaxRate: 0.15,
   returnAssumptions: { stocks: 0.10, bonds: 0.05, cash: 0.03, inflation: 0.03 },
@@ -434,6 +522,8 @@ export default function RetirementPlanner() {
   const [inputs, setInputs] = useState(DEFAULTS);
   const [activeTab, setActiveTab] = useState("personal");
   const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [mcResults, setMcResults] = useState(null);
+  const [mcRunning, setMcRunning] = useState(false);
   const debouncedInputs = useDebounce(inputs, 400);
 
   // Scenario management
@@ -446,12 +536,8 @@ export default function RetirementPlanner() {
   useEffect(() => {
     try {
       const idx = localStorage.getItem("scenarios-index");
-      if (idx) {
-        setScenarios(JSON.parse(idx));
-      }
-    } catch (e) {
-      // No scenarios saved yet
-    }
+      if (idx) setScenarios(JSON.parse(idx));
+    } catch (e) {}
     setLoadingScenarios(false);
   }, []);
 
@@ -476,13 +562,13 @@ export default function RetirementPlanner() {
       const result = localStorage.getItem("scenario-data:" + id);
       if (result) {
         const loaded = JSON.parse(result);
-        // Merge with defaults so new fields don't break
         setInputs({ ...DEFAULTS, ...loaded,
           accounts: { ...DEFAULTS.accounts, ...loaded.accounts },
           rothConversion: { ...DEFAULTS.rothConversion, ...loaded.rothConversion },
           socialSecurity: { ...DEFAULTS.socialSecurity, ...loaded.socialSecurity },
           pension: { ...DEFAULTS.pension, ...loaded.pension },
           location: { ...DEFAULTS.location, ...loaded.location },
+          spending: { ...DEFAULTS.spending, ...(loaded.spending || {}) },
           returnAssumptions: { ...DEFAULTS.returnAssumptions, ...loaded.returnAssumptions },
         });
         const entry = scenarios.find(s => s.id === id);
@@ -502,9 +588,7 @@ export default function RetirementPlanner() {
       const newList = scenarios.filter(s => s.id !== id);
       localStorage.setItem("scenarios-index", JSON.stringify(newList));
       setScenarios(newList);
-    } catch (e) {
-      // silent
-    }
+    } catch (e) {}
   }, [scenarios]);
 
   const update = useCallback((f, v) => setInputs(p => ({ ...p, [f]: v })), []);
@@ -518,6 +602,20 @@ export default function RetirementPlanner() {
   const updateEvent = useCallback((id, f, v) => setInputs(p => ({ ...p, lumpSumEvents: p.lumpSumEvents.map(e => e.id === id ? { ...e, [f]: v } : e) })), []);
 
   const results = useMemo(() => runProjection(debouncedInputs), [debouncedInputs]);
+
+  // Clear MC results when inputs change (stale)
+  useEffect(() => { setMcResults(null); }, [debouncedInputs]);
+
+  const runMC = useCallback(() => {
+    setMcRunning(true);
+    setTimeout(() => {
+      requestAnimationFrame(() => {
+        const res = runMonteCarlo(inputs);
+        setMcResults(res);
+        setMcRunning(false);
+      });
+    }, 30);
+  }, [inputs]);
 
   const moneyLasts = !results.ruined;
   const successColor = moneyLasts ? "text-emerald-600" : "text-red-500";
@@ -533,6 +631,7 @@ export default function RetirementPlanner() {
     { id: "expenses", label: "Expenses" },
     { id: "events", label: "Events" },
     { id: "tax", label: "Tax" },
+    { id: "mc", label: "Monte Carlo" },
   ];
 
   const accumData = results.data.filter(d => !d.isRetired);
@@ -682,15 +781,39 @@ export default function RetirementPlanner() {
               <div className="mb-4 p-3 rounded-lg border border-orange-800/30 bg-orange-950/20">
                 <div className="flex items-center gap-2 mb-2"><span className="text-sm">🇪🇸</span><span className="text-[11px] text-orange-400 font-semibold">Spain Phase</span></div>
                 <Field label="Years in Spain" value={inputs.location.yearsInSpain} onChange={v => updateNested("location", "yearsInSpain", v)} min={1} max={30} />
-                <Field label="Annual Expenses in Spain" value={inputs.location.expensesSpain} onChange={v => updateNested("location", "expensesSpain", v)} prefix="$" step={5000} hint="CT house rented, covers its own costs" />
+                <Field label="Fixed Expenses (Spain)" value={inputs.location.fixedSpain} onChange={v => updateNested("location", "fixedSpain", v)} prefix="$" step={5000} hint="Housing, food, healthcare, insurance" />
+                <Field label="Discretionary (Spain)" value={inputs.location.discretionarySpain} onChange={v => updateNested("location", "discretionarySpain", v)} prefix="$" step={5000} hint="Travel, dining, entertainment (gets cut in dips)" />
+                <p className="text-[10px] text-slate-500">Total: {fmt(inputs.location.fixedSpain + inputs.location.discretionarySpain)}/yr pre-tax</p>
               </div>
             )}
             <div className="mb-4 p-3 rounded-lg border border-slate-700">
               <div className="flex items-center gap-2 mb-2"><span className="text-sm">🏠</span><span className="text-[11px] text-slate-300 font-semibold">{inputs.location.spainFirst ? "CT Phase (after Spain)" : "CT Retirement"}</span></div>
-              <Field label="Annual Expenses in CT" value={inputs.location.expensesCT} onChange={v => updateNested("location", "expensesCT", v)} prefix="$" step={5000} hint="$210K before mortgage payoff (2050)" />
+              <Field label="Fixed Expenses (CT)" value={inputs.location.fixedCT} onChange={v => updateNested("location", "fixedCT", v)} prefix="$" step={5000} hint="Housing, food, healthcare, insurance" />
+              <Field label="Discretionary (CT)" value={inputs.location.discretionaryCT} onChange={v => updateNested("location", "discretionaryCT", v)} prefix="$" step={5000} hint="Travel, dining, entertainment (gets cut in dips)" />
+              <p className="text-[10px] text-slate-500">Total: {fmt(inputs.location.fixedCT + inputs.location.discretionaryCT)}/yr pre-tax</p>
             </div>
+
             <div className="border-t border-slate-700 my-3" />
             <Field label="Expense Growth Rate" value={inputs.expenseGrowthRate} onChange={v => update("expenseGrowthRate", v)} step={0.005} suffix="per year" />
+
+            <div className="border-t border-slate-700 my-3" />
+            <p className="text-[10px] uppercase tracking-widest text-slate-500 font-semibold mb-3">Spending Flexibility</p>
+            <Field label="Dip Threshold (% below peak)" value={inputs.spending.dipThreshold} onChange={v => updateNested("spending", "dipThreshold", v)} step={0.05} hint="Portfolio decline from high-water mark that triggers a cut" />
+            <Field label="Discretionary Cut" value={inputs.spending.discretionaryCut} onChange={v => updateNested("spending", "discretionaryCut", v)} step={0.05} hint="How much to reduce discretionary when dip is triggered" />
+
+            <div className="mt-2 p-2.5 rounded-lg border border-slate-700">
+              <p className="text-[10px] text-slate-400 font-semibold mb-1">How it works</p>
+              <p className="text-[10px] text-slate-500 leading-relaxed">
+                If the portfolio drops {Math.round(inputs.spending.dipThreshold * 100)}% or more from its
+                highest balance, discretionary spending is cut by {Math.round(inputs.spending.discretionaryCut * 100)}%.
+                Fixed expenses (housing, food, healthcare) are never cut.
+                Spending returns to normal when the portfolio recovers.
+                Cut years are marked with a yellow dot in the table.
+              </p>
+              <p className="text-[10px] text-slate-500 mt-1">
+                CT: {fmt(inputs.location.fixedCT)} fixed + {fmt(Math.round(inputs.location.discretionaryCT * (1 - inputs.spending.discretionaryCut)))} cut discretionary = {fmt(inputs.location.fixedCT + Math.round(inputs.location.discretionaryCT * (1 - inputs.spending.discretionaryCut)))} in a dip year
+              </p>
+            </div>
           </>)}
 
           {activeTab === "events" && (<>
@@ -735,6 +858,82 @@ export default function RetirementPlanner() {
                 (after 5-year seasoning). Roth conversions are taxable events captured by this rate.
               </p>
             </div>
+          </>)}
+
+          {activeTab === "mc" && (<>
+            <p className="text-[10px] uppercase tracking-widest text-slate-500 font-semibold mb-3">Monte Carlo Stress Test</p>
+            <p className="text-[10px] text-slate-500 mb-4 leading-relaxed">
+              Runs 500 simulations of your current scenario with randomized market returns each year.
+              Uses log-normal distributions around your expected returns with historical volatility
+              (stocks 18%, bonds 6%, cash 1%).
+            </p>
+
+            <button onClick={runMC} disabled={mcRunning}
+              className={`w-full py-2.5 rounded-lg text-white text-xs font-semibold transition-colors shadow-md ${
+                mcRunning ? "bg-slate-600 cursor-wait" : "bg-sky-600 hover:bg-sky-500 shadow-sky-900/30"
+              }`}>
+              {mcRunning ? (
+                <span className="flex items-center justify-center gap-2">
+                  <span className="w-3 h-3 border-2 border-white border-t-transparent rounded-full animate-spin" />
+                  Running 500 paths...
+                </span>
+              ) : "Run Monte Carlo"}
+            </button>
+
+            {mcResults && (
+              <div className="mt-4">
+                <div className={`p-4 rounded-xl border ${
+                  mcResults.successRate >= 0.9 ? "bg-emerald-900/20 border-emerald-700/40" :
+                  mcResults.successRate >= 0.7 ? "bg-amber-900/20 border-amber-700/40" :
+                  "bg-red-900/20 border-red-700/40"
+                }`}>
+                  <p className="text-[10px] uppercase tracking-widest text-slate-500 font-semibold mb-2">Success Rate</p>
+                  <p className={`text-3xl font-bold ${
+                    mcResults.successRate >= 0.9 ? "text-emerald-400" :
+                    mcResults.successRate >= 0.7 ? "text-amber-400" :
+                    "text-red-400"
+                  }`}>
+                    {Math.round(mcResults.successRate * 100)}%
+                  </p>
+                  <p className="text-[10px] text-slate-500 mt-1">
+                    {Math.round(mcResults.successRate * mcResults.runs)} of {mcResults.runs} paths survived to age {inputs.lifeExpectancy}
+                  </p>
+                </div>
+
+                <div className="mt-3 p-2.5 rounded-lg border border-slate-700">
+                  <p className="text-[10px] text-slate-400 font-semibold mb-1">Ending balance distribution at age {inputs.lifeExpectancy}</p>
+                  <p className="text-[10px] text-slate-500">10th percentile: {fmt(mcResults.p10Ending)}</p>
+                  <p className="text-[10px] text-slate-500">Median: {fmt(mcResults.medianEnding)}</p>
+                  <p className="text-[10px] text-slate-500">90th percentile: {fmt(mcResults.p90Ending)}</p>
+                  <p className="text-[10px] text-slate-500 mt-1">Deterministic: {fmt(results.finalBalance)}</p>
+                </div>
+
+                <div className="mt-3 p-2.5 rounded-lg border border-slate-700">
+                  <p className="text-[10px] text-slate-400 font-semibold mb-1">How to read this</p>
+                  <p className="text-[10px] text-slate-500 leading-relaxed">
+                    {mcResults.successRate >= 0.9
+                      ? "90%+ is generally considered very safe. Your plan is robust against most market conditions."
+                      : mcResults.successRate >= 0.7
+                      ? "70-90% means your plan works in most scenarios but has some vulnerability to bad market sequences. Consider reducing expenses or working a bit longer."
+                      : "Below 70% suggests meaningful risk. Bad early returns could deplete your portfolio. Try adjusting retirement age, expenses, or savings rate."}
+                  </p>
+                </div>
+
+                <p className="text-[9px] text-slate-600 mt-3 text-center">
+                  Results are stochastic. Run again for a slightly different number.
+                </p>
+              </div>
+            )}
+
+            {!mcResults && !mcRunning && (
+              <div className="mt-4 p-3 rounded-lg border border-slate-700">
+                <p className="text-[10px] text-slate-500 leading-relaxed">
+                  The main chart uses fixed expected returns. Monte Carlo randomizes returns each year
+                  to test how your plan holds up under different market sequences, including unlucky
+                  early-retirement crashes.
+                </p>
+              </div>
+            )}
           </>)}
         </div>
       </div>
@@ -793,15 +992,15 @@ export default function RetirementPlanner() {
                 <Tooltip content={<ChartTooltip />} />
                 <ReferenceLine x={inputs.retirementAge} stroke="#64748b" strokeDasharray="6 4" label={{ value: "Retire", position: "top", fontSize: 10, fill: "#64748b" }} />
                 {inputs.location.spainFirst && <ReferenceLine x={inputs.retirementAge + inputs.location.yearsInSpain} stroke="#f97316" strokeDasharray="6 4" label={{ value: "Return CT", position: "top", fontSize: 10, fill: "#f97316" }} />}
-                <Area type="monotone" dataKey="vanguard" stackId="1" stroke="#0ea5e9" strokeWidth={1.5} fill="url(#gV)" />
                 <Area type="monotone" dataKey="trad401k" stackId="1" stroke="#f59e0b" strokeWidth={1.5} fill="url(#g4)" />
+                <Area type="monotone" dataKey="vanguard" stackId="1" stroke="#0ea5e9" strokeWidth={1.5} fill="url(#gV)" />
                 <Area type="monotone" dataKey="roth" stackId="1" stroke="#a78bfa" strokeWidth={1.5} fill="url(#gR)" />
                 <Area type="monotone" dataKey="cashAcct" stackId="1" stroke="#10b981" strokeWidth={1.5} fill="url(#gC)" />
               </AreaChart>
             </ResponsiveContainer>
             <div className="flex items-center justify-center gap-5 mt-2 text-[10px] text-slate-500">
-              <span className="flex items-center gap-1.5"><span className="w-3 h-1 rounded-full bg-sky-500 inline-block" /> Vanguard</span>
               <span className="flex items-center gap-1.5"><span className="w-3 h-1 rounded-full bg-amber-500 inline-block" /> 401K/TSP</span>
+              <span className="flex items-center gap-1.5"><span className="w-3 h-1 rounded-full bg-sky-500 inline-block" /> Vanguard</span>
               <span className="flex items-center gap-1.5"><span className="w-3 h-1 rounded-full bg-violet-400 inline-block" /> Roth</span>
               <span className="flex items-center gap-1.5"><span className="w-3 h-1 rounded-full bg-emerald-500 inline-block" /> Cash</span>
             </div>
@@ -814,7 +1013,7 @@ export default function RetirementPlanner() {
               <span className="text-[10px] text-slate-400">Nominal dollars</span>
             </div>
             <div className="max-h-[440px] overflow-auto">
-              <table className="w-full text-xs" style={{ minWidth: 1280 }}>
+              <table className="w-full text-xs" style={{ minWidth: 1320 }}>
                 <thead className="sticky top-0 bg-slate-50 z-10">
                   <tr className="text-slate-500 text-[10px] uppercase tracking-wider">
                     <th className="text-left px-2 py-2 font-semibold">Jose</th>
@@ -831,6 +1030,7 @@ export default function RetirementPlanner() {
                     <th className="text-right px-2 py-2 font-semibold text-violet-400">Roth</th>
                     <th className="text-right px-2 py-2 font-semibold text-emerald-500">Cash</th>
                     <th className="text-right px-2 py-2 font-semibold text-slate-700">Total</th>
+                    <th className="text-right px-2 py-2 font-semibold text-slate-400">W%</th>
                     <th className="text-left px-2 py-2 font-semibold">Phase</th>
                   </tr>
                 </thead>
@@ -845,7 +1045,12 @@ export default function RetirementPlanner() {
                         <td className="px-2 py-1.5 text-slate-700 font-medium">{d.age}</td>
                         <td className="px-2 py-1.5 text-slate-500">{d.age - 3}</td>
                         <td className="px-2 py-1.5 text-slate-500">{d.year}</td>
-                        <td className="px-2 py-1.5 text-right font-mono text-orange-600">{d.expenses > 0 ? fmtShort(d.expenses) : "-"}</td>
+                        <td className="px-2 py-1.5 text-right font-mono text-orange-600">
+                          {d.expenses > 0 ? (<span className="inline-flex items-center gap-1">
+                            {d.spendingCut && <span className="inline-block w-1.5 h-1.5 rounded-full bg-amber-400" title="Discretionary spending cut" />}
+                            {fmtShort(d.expenses)}
+                          </span>) : "-"}
+                        </td>
                         <td className="px-2 py-1.5 text-right font-mono text-blue-500">{(d.ssIncome + d.pensionIncome) > 0 ? fmtShort(d.ssIncome + d.pensionIncome) : "-"}</td>
                         <td className="px-2 py-1.5 text-right font-mono text-violet-600">{d.fromPortfolio > 0 ? fmtShort(d.fromPortfolio) : "-"}</td>
                         <td className="px-2 py-1.5 text-right font-mono text-red-400">{d.tax > 0 ? fmtShort(d.tax) : "-"}</td>
@@ -858,6 +1063,13 @@ export default function RetirementPlanner() {
                         <td className="px-2 py-1.5 text-right font-mono text-violet-500">{fmtShort(d.roth)}</td>
                         <td className="px-2 py-1.5 text-right font-mono text-emerald-600">{fmtShort(d.cashAcct)}</td>
                         <td className={`px-2 py-1.5 text-right font-mono font-semibold ${d.balance > 0 ? "text-slate-800" : "text-red-500"}`}>{fmtShort(d.balance)}</td>
+                        <td className={`px-2 py-1.5 text-right font-mono text-[10px] ${
+                          !d.withdrawRate ? "text-slate-300" :
+                          d.withdrawRate > 0.06 ? "text-red-500" :
+                          d.withdrawRate > 0.04 ? "text-amber-500" : "text-emerald-600"
+                        }`}>
+                          {d.withdrawRate ? (d.withdrawRate * 100).toFixed(1) + "%" : "-"}
+                        </td>
                         <td className="px-2 py-1.5"><LocationBadge location={d.location} /></td>
                       </tr>
                     );

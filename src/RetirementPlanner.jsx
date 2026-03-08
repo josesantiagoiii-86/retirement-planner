@@ -338,18 +338,39 @@ function mcReturnsGenerator(isRetired, inputs) {
 function runMonteCarlo(inputs, runs = 500) {
   let successes = 0;
   const endingBalances = [];
+  const failureAges = [];
   for (let i = 0; i < runs; i++) {
     const result = runProjection(inputs, mcReturnsGenerator);
     endingBalances.push(result.finalBalance);
-    if (!result.ruined) successes++;
+    if (!result.ruined) {
+      successes++;
+    } else if (result.ruinAge) {
+      failureAges.push(result.ruinAge);
+    }
   }
   endingBalances.sort((a, b) => a - b);
+  failureAges.sort((a, b) => a - b);
+
+  // Build failure age distribution in 5-year buckets
+  const failureDist = [];
+  if (failureAges.length > 0) {
+    const minAge = Math.floor(failureAges[0] / 5) * 5;
+    const maxAge = Math.ceil(failureAges[failureAges.length - 1] / 5) * 5;
+    for (let bucket = minAge; bucket <= maxAge; bucket += 5) {
+      const count = failureAges.filter(a => a >= bucket && a < bucket + 5).length;
+      failureDist.push({ ageRange: `${bucket}-${bucket + 4}`, count, pct: count / runs });
+    }
+  }
+
   return {
     successRate: successes / runs,
     runs,
     medianEnding: endingBalances[Math.floor(runs / 2)],
     p10Ending: endingBalances[Math.floor(runs * 0.1)],
     p90Ending: endingBalances[Math.floor(runs * 0.9)],
+    failureDist,
+    failureCount: failureAges.length,
+    medianFailureAge: failureAges.length > 0 ? failureAges[Math.floor(failureAges.length / 2)] : null,
   };
 }
 
@@ -509,6 +530,7 @@ const DEFAULTS = {
   expenseGrowthRate: 0.03,
   effectiveTaxRate: 0.15,
   returnAssumptions: { stocks: 0.10, bonds: 0.05, cash: 0.03, inflation: 0.03 },
+  valuationOutlook: "historical",
   lumpSumEvents: [
     { id: "1", name: "Sell CT house", amount: 580000, age: 55, enabled: true },
   ],
@@ -742,8 +764,35 @@ export default function RetirementPlanner() {
             <AllocationEditor label="Pre-Retirement Allocation" value={inputs.preRetirementAllocation} onChange={v => update("preRetirementAllocation", v)} />
             <AllocationEditor label="Post-Retirement Allocation" value={inputs.postRetirementAllocation} onChange={v => update("postRetirementAllocation", v)} />
             <div className="border-t border-slate-700 my-4" />
+            <p className="text-[10px] uppercase tracking-widest text-slate-500 font-semibold mb-3">Market Valuation Outlook</p>
+            <div className="grid grid-cols-3 gap-1 mb-3">
+              {[
+                { id: "conservative", label: "Conservative", rate: 0.05, desc: "CAPE > 28" },
+                { id: "moderate", label: "Moderate", rate: 0.07, desc: "CAPE 20-28" },
+                { id: "historical", label: "Historical", rate: 0.10, desc: "Long-run avg" },
+              ].map(o => (
+                <button key={o.id} onClick={() => { update("valuationOutlook", o.id); updateReturn("stocks", o.rate); }}
+                  className={`px-2 py-2 rounded-lg text-center transition-all ${
+                    inputs.valuationOutlook === o.id
+                      ? "bg-sky-600 text-white shadow-md shadow-sky-900/30"
+                      : "bg-slate-700 text-slate-400 hover:text-slate-200 hover:bg-slate-600"
+                  }`}>
+                  <p className="text-[11px] font-semibold">{o.label}</p>
+                  <p className="text-[9px] opacity-70">{o.desc}</p>
+                  <p className="text-[10px] font-mono mt-0.5">{(o.rate * 100)}%</p>
+                </button>
+              ))}
+            </div>
+            <p className="text-[10px] text-slate-500 mb-3 leading-relaxed">
+              Based on Shiller CAPE ratio. Current CAPE is ~30+, suggesting conservative
+              or moderate expectations for the next 10-15 years. You can also set a custom stock return below.
+            </p>
+
+            <div className="border-t border-slate-700 my-4" />
             <p className="text-[10px] uppercase tracking-widest text-slate-500 font-semibold mb-3">Expected Returns</p>
-            <Field label="Stocks (annual)" value={inputs.returnAssumptions.stocks} onChange={v => updateReturn("stocks", v)} step={0.005} hint="S&P historical ~10%" />
+            <Field label="Stocks (annual)" value={inputs.returnAssumptions.stocks}
+              onChange={v => { updateReturn("stocks", v); update("valuationOutlook", "custom"); }}
+              step={0.005} hint={inputs.valuationOutlook !== "custom" ? `Set by ${inputs.valuationOutlook} outlook` : "Custom rate"} />
             <Field label="Bonds (annual)" value={inputs.returnAssumptions.bonds} onChange={v => updateReturn("bonds", v)} step={0.005} hint="Aggregate bond ~5%" />
             <Field label="Cash (annual)" value={inputs.returnAssumptions.cash} onChange={v => updateReturn("cash", v)} step={0.005} />
             <Field label="Inflation (annual)" value={inputs.returnAssumptions.inflation} onChange={v => updateReturn("inflation", v)} step={0.005} />
@@ -754,7 +803,7 @@ export default function RetirementPlanner() {
               <p className="text-[10px] text-slate-500">Vanguard (S&P): {pctFmt(inputs.returnAssumptions.stocks)}</p>
               <p className="text-[10px] text-slate-500">401K (target date): ~6.5%</p>
             </div>
-            <button onClick={() => update("returnAssumptions", DEFAULTS.returnAssumptions)}
+            <button onClick={() => { update("returnAssumptions", DEFAULTS.returnAssumptions); update("valuationOutlook", "historical"); }}
               className="mt-2 text-[10px] text-slate-500 hover:text-slate-300 transition-colors underline">Reset to defaults</button>
           </>)}
 
@@ -918,6 +967,36 @@ export default function RetirementPlanner() {
                       : "Below 70% suggests meaningful risk. Bad early returns could deplete your portfolio. Try adjusting retirement age, expenses, or savings rate."}
                   </p>
                 </div>
+
+                {mcResults.failureDist.length > 0 && (
+                  <div className="mt-3 p-2.5 rounded-lg border border-slate-700">
+                    <p className="text-[10px] text-slate-400 font-semibold mb-2">When failures happen</p>
+                    <p className="text-[10px] text-slate-500 mb-2">
+                      {mcResults.failureCount} paths failed. Median failure age: {mcResults.medianFailureAge}.
+                    </p>
+                    <div className="space-y-1">
+                      {mcResults.failureDist.map(b => (
+                        <div key={b.ageRange} className="flex items-center gap-2">
+                          <span className="text-[10px] text-slate-500 w-12 text-right font-mono">{b.ageRange}</span>
+                          <div className="flex-1 h-3 bg-slate-700 rounded-full overflow-hidden">
+                            <div className="h-full bg-red-500 rounded-full transition-all"
+                              style={{ width: `${Math.max(2, (b.count / mcResults.failureCount) * 100)}%` }} />
+                          </div>
+                          <span className="text-[10px] text-slate-500 w-16 font-mono">
+                            {b.count} ({(b.pct * 100).toFixed(1)}%)
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                    <p className="text-[9px] text-slate-600 mt-2">
+                      {mcResults.failureDist[0]?.ageRange && parseInt(mcResults.failureDist[0].ageRange) >= 85
+                        ? "Failures cluster late in life. Your spending flexibility would likely prevent these."
+                        : mcResults.failureDist[0]?.ageRange && parseInt(mcResults.failureDist[0].ageRange) >= 70
+                        ? "Failures mostly in later years. Spending cuts would help, but keep an eye on early retirement burn rate."
+                        : "Some early failures detected. Consider a higher savings cushion or later retirement date."}
+                    </p>
+                  </div>
+                )}
 
                 <p className="text-[9px] text-slate-600 mt-3 text-center">
                   Results are stochastic. Run again for a slightly different number.
